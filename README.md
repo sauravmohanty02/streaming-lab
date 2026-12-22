@@ -1,6 +1,6 @@
 # Streaming Lab
 
-A small real-time data pipeline that runs on a laptop. A Python producer writes shop orders to **Apache Kafka**. A Python consumer group reads them, and **Apache Flink** calculates live revenue from the same stream with SQL.
+A small real-time data pipeline that runs on a laptop. A Python producer writes shop orders to **Apache Kafka**. A Python consumer group reads them, and **Apache Flink** runs SQL jobs on the same stream: one calculates live revenue, and one joins orders with payments to find orders nobody paid for.
 
 I built it to learn how streaming systems behave, including when a consumer stops, when orders arrive late, and when old data has to be processed again.
 
@@ -17,9 +17,11 @@ flowchart LR
         P["order_producer.py"]
         A["order_consumer.py (A)"]
         B["order_consumer.py (B)"]
+        PS["payment_service.py"]
+        R["revenue_consumer.py"]
     end
     subgraph docker["Docker network"]
-        K[("Kafka<br/>topic: orders<br/>3 partitions")]
+        K[("Kafka<br/>orders, payments,<br/>revenue_per_window,<br/>unpaid_orders")]
         UI["Kafka UI :8080"]
         JM["Flink JobManager :8081"]
         TM["Flink TaskManager<br/>4 slots"]
@@ -27,7 +29,11 @@ flowchart LR
     P -->|"localhost:9092, key = user_id"| K
     K -->|"group: shipping"| A
     K -->|"group: shipping"| B
-    K -->|"kafka:29092"| TM
+    K -->|"orders"| PS
+    PS -->|"payments, key = order_id"| K
+    K -->|"orders, payments"| TM
+    TM -->|"revenue_per_window, unpaid_orders"| K
+    K -->|"revenue_per_window"| R
     K -->|"kafka:29092"| UI
     JM <-->|"schedules jobs"| TM
 ```
@@ -97,6 +103,64 @@ FROM SESSION(TABLE orders PARTITION BY user_id, DESCRIPTOR(order_time), INTERVAL
 GROUP BY user_id, window_start, window_end;
 ```
 
+## Flink jobs
+
+These run on their own and write their results back to Kafka. Each uses 2 of the 4 task slots.
+
+**Revenue per category, every 10 seconds, exactly once**
+
+```bash
+docker exec jobmanager /opt/flink/bin/sql-client.sh -i /opt/sql/orders.sql -f /opt/sql/revenue_job.sql
+python revenue_consumer.py
+```
+
+Results are committed with each checkpoint, so they appear in batches about every 30 seconds. To also see rows that are not committed yet, run a second reader with `--group raw --isolation read_uncommitted`.
+
+**Orders not paid within 30 seconds**
+
+`payment_service.py` simulates a payment system. By default it pays 80% of orders within 15 seconds, 10% too late (40–60 seconds), and 10% never.
+
+```bash
+python payment_service.py             # terminal 1, start this first
+python order_producer.py --rate 2     # terminal 2
+
+docker exec jobmanager /opt/flink/bin/sql-client.sh -i /opt/sql/orders.sql -f /opt/sql/unpaid_job.sql
+docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
+  --topic unpaid_orders --formatter-property print.key=true
+```
+
+An alert arrives about 35–50 seconds after the order. Flink has to wait until a payment can no longer arrive in time.
+
+Cancel a job from the dashboard at http://localhost:8081.
+
+## Joining two streams
+
+Run these in the SQL client while the producer and the payment service are running.
+
+**Paid within 30 seconds (interval join)**
+
+```sql
+SELECT o.order_id, o.category, p.amount, p.pay_method,
+       TIMESTAMPDIFF(SECOND, o.order_time, p.pay_time) AS secs_to_pay
+FROM orders AS o
+JOIN payments AS p
+  ON  o.order_id = p.order_id
+  AND p.pay_time BETWEEN o.order_time AND o.order_time + INTERVAL '30' SECOND;
+```
+
+**The same join without a time limit (regular join)**
+
+```sql
+SET 'sql-client.execution.result-mode' = 'changelog';
+
+SELECT o.order_id, o.category, p.pay_method
+FROM orders AS o
+LEFT JOIN payments AS p
+  ON o.order_id = p.order_id;
+```
+
+The regular join first shows an order with no payment, then takes that row back and replaces it when the payment arrives. It also has to remember every order forever. The interval join forgets an order once its 30 seconds are over, and its results never change.
+
 ## Experiments and results
 
 | Experiment | What happened |
@@ -105,6 +169,9 @@ GROUP BY user_id, window_start, window_end;
 | **Lag:** send 30 orders with no consumer running | Kafka kept them, lag rose to 30, and the consumer caught up when it restarted. |
 | **Replay:** move the group back to the start | All 170 stored orders were read again. |
 | **Late orders:** give 30% of 500 orders a time 5–30 seconds in the past | Waiting 5 seconds for late orders missed 70 of them. Waiting 30 seconds missed none, but results came later. |
+| **Crash, at-least-once:** kill the Flink worker between two checkpoints | It recovered from the last checkpoint. No results were lost, but 4 rows were written twice. |
+| **Crash, exactly-once:** the same crash with transactions on | A `read_committed` reader saw no duplicates. A `read_uncommitted` reader still saw 4. |
+| **Unpaid orders:** compare Flink's alerts with what the payment service decided | All 71 unpaid orders were flagged. None were missed and none were wrong. |
 
 ## How it works
 
@@ -112,6 +179,8 @@ GROUP BY user_id, window_start, window_end;
 - **No silent loss.** The consumer saves its position after handling an order. A crash can repeat an order, but not skip one.
 - **No duplicates from retries.** The producer uses `acks=all` and idempotent writes.
 - **Event time.** Flink groups orders by when they happened, not when they arrived. A watermark decides how long to wait for late ones.
+- **Crash recovery.** A checkpoint saves Flink's position in Kafka and its working memory together, so both go back to the same moment after a crash.
+- **Exactly-once results.** Flink writes revenue rows in a Kafka transaction and commits it with the checkpoint.
 
 This is a learning setup: one Kafka broker, no encryption, and Kafka's data lives inside its container.
 
@@ -124,11 +193,16 @@ scripts/create-topics.sh    creates the topics
 netcheck.py                 tests the Kafka connection in three steps
 order_producer.py           writes random orders
 order_consumer.py           reads orders as part of a consumer group
-sql/orders.sql              describes the topic as a Flink table
+payment_service.py          reads orders and writes simulated payments
+revenue_consumer.py         prints revenue results and marks duplicates
+sql/orders.sql              describes the orders and payments topics as Flink tables
+sql/revenue_job.sql         Flink job: revenue per category every 10 seconds
+sql/unpaid_job.sql          Flink job: orders not paid within 30 seconds
 ```
 
 ## Next
 
-- [ ] Write Flink's results back to Kafka
-- [ ] Recover a Flink job from a checkpoint after a crash
+- [x] Write Flink's results back to Kafka
+- [x] Recover a Flink job from a checkpoint after a crash
+- [x] Join two streams to find unpaid orders
 - [ ] Build the same job with Flink's DataStream API
