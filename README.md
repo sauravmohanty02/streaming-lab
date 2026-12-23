@@ -17,7 +17,7 @@ flowchart LR
         P["order_producer.py"]
         A["order_consumer.py (A)"]
         B["order_consumer.py (B)"]
-        PS["payment_service.py"]
+        PS["payment_service.py or<br/>safe_payment_service.py"]
         R["revenue_consumer.py"]
     end
     subgraph docker["Docker network"]
@@ -133,6 +133,32 @@ An alert arrives about 35–50 seconds after the order. Flink has to wait until 
 
 Cancel a job from the dashboard at http://localhost:8081.
 
+## A payment service that survives a crash
+
+`payment_service.py` keeps its planned payments in memory. If it stops, Kafka already counts those orders as read, so nobody pays them and Flink reports them as unpaid. `safe_payment_service.py` does the same job, but keeps the plans in a SQLite file:
+
+```mermaid
+flowchart LR
+    O["Read an order"] --> N["Save the planned payment<br/>in payments.db"]
+    N --> C["Commit the<br/>Kafka offset"]
+    C --> S["When due, send it<br/>and wait for Kafka"]
+    S --> M["Mark it as sent"]
+```
+
+Each step is recorded only after the work is done, so a crash can repeat a step but never skip one. Repeats are harmless: an order can have only one planned payment, and a payment keeps the same `payment_id` every time it is sent. Anything reading `payments` should ignore an ID it has already seen.
+
+Run it in place of `payment_service.py`, not next to it, because both use the same consumer group:
+
+```bash
+python safe_payment_service.py        # terminal 1
+python order_producer.py --rate 2     # terminal 2
+pkill -9 -f safe_payment_service.py   # terminal 3: crash it, then start it again
+```
+
+A fixed `group.instance.id` lets the restarted service take its partitions back at once. Without it, Kafka waits up to 45 seconds after a crash, and some payments go out too late.
+
+SQLite keeps this simple, but it ties the service to one machine. To run several copies, I would use a shared database such as PostgreSQL. If the service is down for longer than about 30 seconds, payments are still sent, but Flink may already have reported those orders.
+
 ## Joining two streams
 
 Run these in the SQL client while the producer and the payment service are running.
@@ -172,6 +198,9 @@ The regular join first shows an order with no payment, then takes that row back 
 | **Crash, at-least-once:** kill the Flink worker between two checkpoints | It recovered from the last checkpoint. No results were lost, but 4 rows were written twice. |
 | **Crash, exactly-once:** the same crash with transactions on | A `read_committed` reader saw no duplicates. A `read_uncommitted` reader still saw 4. |
 | **Unpaid orders:** compare Flink's alerts with what the payment service decided | All 71 unpaid orders were flagged. None were missed and none were wrong. |
+| **Payment service crashes:** stop or kill the safe version 6 times during 214 orders | No planned payment was lost. 2 were sent twice, each with the same `payment_id`. Flink raised no false alerts. |
+| **Kafka freezes:** pause Kafka for 9 seconds while payments are due | The service kept retrying, and all 18 planned payments were sent. |
+| **Slow takeover:** restart once and kill once during 383 orders, with and without a fixed `group.instance.id` | Without it, Flink raised 4 false alerts. With it, none. |
 
 ## How it works
 
@@ -180,6 +209,7 @@ The regular join first shows an order with no payment, then takes that row back 
 - **No duplicates from retries.** The producer uses `acks=all` and idempotent writes.
 - **Event time.** Flink groups orders by when they happened, not when they arrived. A watermark decides how long to wait for late ones.
 - **Crash recovery.** A checkpoint saves Flink's position in Kafka and its working memory together, so both go back to the same moment after a crash.
+- **No lost payments.** The safe payment service saves its plan before it commits the Kafka offset, and marks a payment as sent only after Kafka confirms it.
 - **Exactly-once results.** Flink writes revenue rows in a Kafka transaction and commits it with the checkpoint.
 
 This is a learning setup: one Kafka broker, no encryption, and Kafka's data lives inside its container.
@@ -194,6 +224,8 @@ netcheck.py                 tests the Kafka connection in three steps
 order_producer.py           writes random orders
 order_consumer.py           reads orders as part of a consumer group
 payment_service.py          reads orders and writes simulated payments
+safe_payment_service.py     the same, but survives restarts and crashes
+notebook.py                 stores planned payments in a SQLite file
 revenue_consumer.py         prints revenue results and marks duplicates
 sql/orders.sql              describes the orders and payments topics as Flink tables
 sql/revenue_job.sql         Flink job: revenue per category every 10 seconds
@@ -205,4 +237,5 @@ sql/unpaid_job.sql          Flink job: orders not paid within 30 seconds
 - [x] Write Flink's results back to Kafka
 - [x] Recover a Flink job from a checkpoint after a crash
 - [x] Join two streams to find unpaid orders
+- [x] Keep the payment service's work safe across crashes
 - [ ] Build the same job with Flink's DataStream API
