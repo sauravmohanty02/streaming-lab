@@ -1,6 +1,6 @@
 # Streaming Lab
 
-A small real-time data pipeline that runs on a laptop. A Python producer writes shop orders to **Apache Kafka**. A Python consumer group reads them, and **Apache Flink** runs SQL jobs on the same stream: one calculates live revenue, and one joins orders with payments to find orders nobody paid for. Bad messages are set aside instead of stopping the pipeline, and a **schema registry** keeps the format of an order from changing in a way that breaks the readers.
+A small real-time data pipeline that runs on a laptop. A Python producer writes shop orders to **Apache Kafka**. A Python consumer group reads them, and **Apache Flink** runs SQL jobs on the same stream: one calculates live revenue, and one joins orders with payments to find orders nobody paid for. Bad messages are set aside instead of stopping the pipeline, and a **schema registry** keeps the format of an order from changing in a way that breaks the readers. The same pipeline also runs on a **three-server Kafka cluster** and keeps working when a server crashes.
 
 I built it to learn how streaming systems behave, including when a consumer stops, when orders arrive late, when a message is broken, and when old data has to be processed again.
 
@@ -214,6 +214,66 @@ A schema checks the shape of an order, not whether it makes sense: `-18.0` is a 
 
 **Known limits.** Flink's `avro-confluent` format can't skip a message that isn't Avro, so one in `orders_avro` puts the job in a restart loop. The registry is set to `FULL`, which compares a change only with the latest version. `FULL_TRANSITIVE` would compare it with all of them.
 
+## Three Kafka servers
+
+With one server, a crash stops everything. `docker-compose.cluster.yml` starts three that keep copies of each other's data. It is separate from the main setup and uses ports 9192, 9292 and 9392.
+
+```mermaid
+flowchart LR
+    P["Python programs"] --> L
+    F["Flink jobs"] --> L
+    subgraph cluster["One partition on three servers"]
+        L[("kafka-1<br/>leader")] -->|"copy"| A[("kafka-2<br/>follower")]
+        L -->|"copy"| B[("kafka-3<br/>follower")]
+    end
+```
+
+Each partition has a leader and two followers. If the leader crashes, an up-to-date follower takes over. With `acks=all` and `min.insync.replicas=2`, Kafka confirms an order only when at least two servers have it.
+
+```bash
+docker compose -f docker-compose.cluster.yml up -d --wait
+./scripts/create-topics.sh kafka-1
+
+python failover_test.py --seconds 60     # terminal 1: send orders, then check that none are lost
+docker kill kafka-1                      # terminal 2: crash a server while it runs
+docker start kafka-1
+```
+
+To see how orders get lost, run the test with `--acks 1`, where the leader's word alone is enough. I cut the leader off from the other two servers, then crashed it:
+
+| Setting | Orders confirmed | Confirmed but missing | Longest wait |
+|---|---|---|---|
+| `acks=1` | 292 | 37 | 11 s |
+| `acks=all` | 294 | 0 | 20 s |
+
+With two of the three servers down, `acks=all` makes orders wait instead of keeping only one copy.
+
+**The whole pipeline on the cluster**
+
+Start with an empty cluster (`docker compose -f docker-compose.cluster.yml down`, then `up` and create the topics as above), and cancel any running Flink jobs, because these two need all 4 slots.
+
+```bash
+# Let Flink reach the cluster's Docker network
+docker network connect kafka-cluster_default jobmanager
+docker network connect kafka-cluster_default taskmanager
+
+./scripts/run-on-cluster.sh unpaid_job
+./scripts/run-on-cluster.sh revenue_job
+
+SERVERS=localhost:9192,localhost:9292,localhost:9392        # set this in each terminal
+python safe_payment_service.py --bootstrap $SERVERS --notes payments-cluster.db    # terminal 1
+python order_producer.py --bootstrap $SERVERS --rate 5 --count 750                 # terminal 2
+docker kill kafka-3                                         # terminal 3, then: docker start kafka-3
+
+python pipeline_check.py                                    # when the producer has finished
+```
+
+`pipeline_check.py` works out the right alerts and revenue from the stored orders and payments, and compares them with Flink's. It leaves out about the last minute, which Flink may not have decided yet.
+
+A payment can be stored twice if a server crashes before its confirmation arrives. Both copies have the same `payment_id`.
+
+All three servers run on one computer, so this shows a server crashing, not a computer failing.
+
 ## Joining two streams
 
 Run these in the SQL client while the producer and the payment service are running.
@@ -260,6 +320,9 @@ The regular join first shows an order with no payment, then takes that row back 
 | **Producer bugs:** rename, remove or add a field with the schema check on | Every broken order was refused before it reached Kafka. |
 | **Registry down:** restart the payment service while the registry is stopped | It stopped without setting any order aside. Once the registry was back, it handled the waiting orders. |
 | **Schema change:** send 457 orders in two schema versions to readers that only know the first | All were handled. Flink's 69 alerts and 28 revenue rows were all correct. |
+| **Kafka server crash:** kill one of three servers while 273 orders are sent | None were lost or stored twice. The longest wait for a confirmation was 10 seconds. |
+| **Two of three servers down:** send 331 orders with `acks=all` | Kafka stopped confirming orders until a second server was back. Then all 331 were stored. |
+| **Pipeline on the cluster:** crash two servers, one after the other, during 1,650 orders | No order was lost and neither Flink job restarted. All 398 alerts and 79 revenue windows were correct. 20 payments were stored twice, each with the same `payment_id`. |
 
 ## How it works
 
@@ -270,16 +333,19 @@ The regular join first shows an order with no payment, then takes that row back 
 - **Crash recovery.** A checkpoint saves Flink's position in Kafka and its working memory together, so both go back to the same moment after a crash.
 - **No lost payments.** The safe payment service saves its plan before it commits the Kafka offset, and marks a payment as sent only after Kafka confirms it.
 - **Bad messages don't block good ones.** They are copied to a dead letter queue before the offset is committed. If the registry is the problem, the service stops instead, so an outage can't empty good orders into the queue.
+- **No lost orders when a server crashes.** On the cluster, every topic has three copies, and an order is confirmed only when at least two servers have it.
 - **Exactly-once results.** Flink writes revenue rows in a Kafka transaction and commits it with the checkpoint.
 
-This is a learning setup: one Kafka broker, no encryption, and Kafka's data lives inside its container.
+This is a learning setup: everything runs on one computer, there is no encryption, and Kafka's data lives inside its containers.
 
 ## Project layout
 
 ```
 docker-compose.yml          Kafka, Kafka UI, the schema registry and Flink
+docker-compose.cluster.yml  three Kafka servers that copy each other's data
 flink/Dockerfile            Flink image with the Kafka and Avro add-ons
-scripts/create-topics.sh    creates the topics
+scripts/create-topics.sh    creates the topics, on the single server or the cluster
+scripts/run-on-cluster.sh   starts a Flink job that uses the cluster
 netcheck.py                 tests the Kafka connection in three steps
 order_producer.py           writes random orders as JSON
 avro_producer.py            writes orders as Avro, checked against the schema
@@ -287,6 +353,8 @@ register_schema.py          registers a schema, or asks if a change is safe
 schemas/                    the order schema, versions 1 and 2
 order_check.py              decides whether an order is usable
 replay_dlq.py               shows, repairs and resends orders that were set aside
+failover_test.py            sends orders while you crash a server, and counts any losses
+pipeline_check.py           checks the orders, payments, alerts and revenue in the cluster
 order_consumer.py           reads orders as part of a consumer group
 payment_service.py          reads orders and writes simulated payments
 safe_payment_service.py     the same, but survives restarts and crashes
@@ -307,6 +375,6 @@ sql/unpaid_job.sql          Flink job: orders not paid within 30 seconds
 - [x] Keep the payment service's work safe across crashes
 - [x] Set bad messages aside instead of stopping
 - [x] Check orders against a schema, and change it safely
-- [ ] Run Kafka on three servers and stop one
+- [x] Run Kafka on three servers and stop one
 - [ ] Monitor lag and checkpoints
 - [ ] Build the same job with Flink's DataStream API
