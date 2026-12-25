@@ -13,6 +13,7 @@ import uuid
 from confluent_kafka import Consumer, Producer
 
 from notebook import open_notebook, save_note, due_notes, mark_sent, count_waiting
+from order_check import read_order
 from payment_service import METHODS, payment_delay_ms
 
 
@@ -52,6 +53,20 @@ def send_due_payments(db, producer):
         print(f"  paid    {order_id[:8]}")
 
 
+def set_aside(producer, msg, reason):
+    """Copy a bad message to the dead letter topic, with a note saying why."""
+    problems = []
+    producer.produce(
+        "orders_dlq",
+        key=msg.key(),
+        value=msg.value(),                          # the original, unchanged
+        headers={"reason": reason, "came_from": f"{msg.topic()}/{msg.partition()}/{msg.offset()}"},
+        on_delivery=lambda err, _: problems.append(err) if err else None,
+    )
+    if producer.flush(10) or problems:
+        raise RuntimeError(f"could not set the message aside: {problems}")   # bookmark stays where it is
+
+
 def main():
     parser = argparse.ArgumentParser(description="Pay for orders, and survive restarts")
     parser.add_argument("--bootstrap", default="localhost:9092")
@@ -82,7 +97,13 @@ def main():
         while True:
             msg = consumer.poll(0.2)
             if msg is not None and msg.error() is None:
-                order = json.loads(msg.value())
+                order, reason = read_order(msg.value())
+                if reason:
+                    set_aside(producer, msg, reason)                      # 1. keep a copy
+                    consumer.commit(message=msg, asynchronous=False)      # 2. move the bookmark
+                    print(f"BAD message set aside: {reason}")
+                    continue
+
                 due_ms, payment = plan_payment(order, args.late_pct, args.never_pct)
 
                 new = save_note(db, order["order_id"], due_ms, payment)   # 1. save the note

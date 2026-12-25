@@ -20,7 +20,7 @@ CREATE TABLE unpaid_orders (
 INSERT INTO unpaid_orders
 SELECT o.order_id, o.user_id, o.category, o.price * o.quantity,
        CAST(o.order_time AS TIMESTAMP(3))
-FROM orders AS o
+FROM good_orders AS o
 LEFT JOIN payments AS p
   ON  o.order_id = p.order_id
   AND p.pay_time BETWEEN o.order_time AND o.order_time + INTERVAL '30' SECOND

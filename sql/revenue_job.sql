@@ -21,5 +21,5 @@ CREATE TABLE revenue_per_window (
 
 INSERT INTO revenue_per_window
 SELECT category, window_start, window_end, COUNT(*), SUM(price * quantity)
-FROM TABLE(TUMBLE(TABLE orders, DESCRIPTOR(order_time), INTERVAL '10' SECOND))
+FROM TABLE(TUMBLE(TABLE good_orders, DESCRIPTOR(order_time), INTERVAL '10' SECOND))
 GROUP BY category, window_start, window_end;
