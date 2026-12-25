@@ -1,8 +1,8 @@
 # Streaming Lab
 
-A small real-time data pipeline that runs on a laptop. A Python producer writes shop orders to **Apache Kafka**. A Python consumer group reads them, and **Apache Flink** runs SQL jobs on the same stream: one calculates live revenue, and one joins orders with payments to find orders nobody paid for.
+A small real-time data pipeline that runs on a laptop. A Python producer writes shop orders to **Apache Kafka**. A Python consumer group reads them, and **Apache Flink** runs SQL jobs on the same stream: one calculates live revenue, and one joins orders with payments to find orders nobody paid for. Bad messages are set aside instead of stopping the pipeline, and a **schema registry** keeps the format of an order from changing in a way that breaks the readers.
 
-I built it to learn how streaming systems behave, including when a consumer stops, when orders arrive late, and when old data has to be processed again.
+I built it to learn how streaming systems behave, including when a consumer stops, when orders arrive late, when a message is broken, and when old data has to be processed again.
 
 ![Kafka 4.3.2](https://img.shields.io/badge/Kafka-4.3.2-231F20?logo=apachekafka&logoColor=white)
 ![Flink 2.2.1](https://img.shields.io/badge/Flink-2.2.1-E6526F?logo=apacheflink&logoColor=white)
@@ -14,14 +14,16 @@ I built it to learn how streaming systems behave, including when a consumer stop
 ```mermaid
 flowchart LR
     subgraph host["Your computer"]
-        P["order_producer.py"]
+        P["order_producer.py (JSON)"]
+        AP["avro_producer.py (Avro)"]
         A["order_consumer.py (A)"]
         B["order_consumer.py (B)"]
         PS["payment_service.py or<br/>safe_payment_service.py"]
         R["revenue_consumer.py"]
     end
     subgraph docker["Docker network"]
-        K[("Kafka<br/>orders, payments,<br/>revenue_per_window,<br/>unpaid_orders")]
+        K[("Kafka<br/>orders, orders_avro,<br/>payments, orders_dlq,<br/>revenue_per_window,<br/>unpaid_orders")]
+        SR["Schema Registry :8085"]
         UI["Kafka UI :8080"]
         JM["Flink JobManager :8081"]
         TM["Flink TaskManager<br/>4 slots"]
@@ -29,9 +31,12 @@ flowchart LR
     P -->|"localhost:9092, key = user_id"| K
     K -->|"group: shipping"| A
     K -->|"group: shipping"| B
-    K -->|"orders"| PS
-    PS -->|"payments, key = order_id"| K
-    K -->|"orders, payments"| TM
+    AP -->|"orders_avro"| K
+    AP -.->|"looks up the schema"| SR
+    K -->|"orders or orders_avro"| PS
+    PS -->|"payments, orders_dlq"| K
+    K -->|"orders or orders_avro, payments"| TM
+    TM -.->|"looks up the schema"| SR
     TM -->|"revenue_per_window, unpaid_orders"| K
     K -->|"revenue_per_window"| R
     K -->|"kafka:29092"| UI
@@ -46,6 +51,7 @@ Kafka has two client listeners because `localhost` means something different ins
 | 29092 | Flink, Kafka UI | Kafka, inside Docker only |
 | 8080 | Browser | Kafka UI |
 | 8081 | Browser | Flink dashboard |
+| 8085 | Python programs | Schema Registry (`schema-registry:8081` inside Docker) |
 
 ## Quick start
 
@@ -55,7 +61,7 @@ You need Docker with Compose, and Python 3.
 git clone https://github.com/sauravmohanty02/streaming-lab.git
 cd streaming-lab
 
-# Start Kafka, Kafka UI and Flink (the first build takes a few minutes)
+# Start Kafka, Kafka UI, the schema registry and Flink (the first build takes a few minutes)
 docker compose up -d --build
 
 # Create the topics
@@ -159,6 +165,55 @@ A fixed `group.instance.id` lets the restarted service take its partitions back 
 
 SQLite keeps this simple, but it ties the service to one machine. To run several copies, I would use a shared database such as PostgreSQL. If the service is down for longer than about 30 seconds, payments are still sent, but Flink may already have reported those orders.
 
+## Handling bad messages
+
+One broken message can stop a whole pipeline: the reader fails on it, restarts at the same place, and fails again. Here, bad messages are set aside and everything else carries on.
+
+- **The payment service** checks each order with `order_check.py`. It copies a bad one to the `orders_dlq` topic (a dead letter queue), with the reason and where it came from, and only then moves on.
+- **The Flink jobs** skip messages that are not valid JSON, and read a view called `good_orders` that leaves out orders with missing or impossible values. An order dated more than an hour ahead is ignored too, because it would push Flink's clock forward and make good orders look late.
+
+```bash
+python replay_dlq.py          # see what was set aside, and why
+python replay_dlq.py --send   # repair what can be repaired and send it back to orders
+```
+
+A replayed order keeps its original time. If it was set aside more than about 30 seconds ago, Flink may report it as unpaid.
+
+## Schemas
+
+JSON lets a producer rename a field without telling anyone, which breaks every reader. `avro_producer.py` writes to a separate topic, `orders_avro`, in Avro, and checks each order against a registered schema first. An order that doesn't fit is never sent.
+
+```bash
+python register_schema.py                # register schemas/order.avsc
+python avro_producer.py --count 60       # send checked orders
+python avro_producer.py --bug rename     # rename a field: every order is refused
+
+python safe_payment_service.py --avro    # the payment service, reading Avro
+docker exec jobmanager /opt/flink/bin/sql-client.sh -i /opt/sql/orders_avro.sql -f /opt/sql/unpaid_job.sql
+```
+
+The Flink jobs are the same files as before. Only the table definition changes, from `orders.sql` to `orders_avro.sql`.
+
+**Changing the schema.** Version 2 adds an optional `coupon`. The registry accepts it because it has a default value, so old readers can read new orders and new readers can read old ones.
+
+```bash
+python register_schema.py --check schemas/order_v2.avsc   # only ask
+python register_schema.py schemas/order_v2.avsc
+python avro_producer.py --count 60 --schema schemas/order_v2.avsc --coupons
+docker exec jobmanager /opt/flink/bin/sql-client.sh -f /opt/sql/coupons.sql
+```
+
+| Change | Registry's answer |
+|---|---|
+| Add a field with a default | Accepted |
+| Add a required field | Refused |
+| Rename or remove `price` | Refused |
+| Change the type of `price` or `quantity` | Refused |
+
+A schema checks the shape of an order, not whether it makes sense: `-18.0` is a valid number. The readers still check the values.
+
+**Known limits.** Flink's `avro-confluent` format can't skip a message that isn't Avro, so one in `orders_avro` puts the job in a restart loop. The registry is set to `FULL`, which compares a change only with the latest version. `FULL_TRANSITIVE` would compare it with all of them.
+
 ## Joining two streams
 
 Run these in the SQL client while the producer and the payment service are running.
@@ -201,6 +256,10 @@ The regular join first shows an order with no payment, then takes that row back 
 | **Payment service crashes:** stop or kill the safe version 6 times during 214 orders | No planned payment was lost. 2 were sent twice, each with the same `payment_id`. Flink raised no false alerts. |
 | **Kafka freezes:** pause Kafka for 9 seconds while payments are due | The service kept retrying, and all 18 planned payments were sent. |
 | **Slow takeover:** restart once and kill once during 383 orders, with and without a fixed `group.instance.id` | Without it, Flink raised 4 false alerts. With it, none. |
+| **Bad messages:** send 21 broken orders and 3 broken payments | Both Flink jobs kept running, and all results were correct. Before the fix, one message that wasn't JSON put a job in a restart loop. |
+| **Producer bugs:** rename, remove or add a field with the schema check on | Every broken order was refused before it reached Kafka. |
+| **Registry down:** restart the payment service while the registry is stopped | It stopped without setting any order aside. Once the registry was back, it handled the waiting orders. |
+| **Schema change:** send 457 orders in two schema versions to readers that only know the first | All were handled. Flink's 69 alerts and 28 revenue rows were all correct. |
 
 ## How it works
 
@@ -210,6 +269,7 @@ The regular join first shows an order with no payment, then takes that row back 
 - **Event time.** Flink groups orders by when they happened, not when they arrived. A watermark decides how long to wait for late ones.
 - **Crash recovery.** A checkpoint saves Flink's position in Kafka and its working memory together, so both go back to the same moment after a crash.
 - **No lost payments.** The safe payment service saves its plan before it commits the Kafka offset, and marks a payment as sent only after Kafka confirms it.
+- **Bad messages don't block good ones.** They are copied to a dead letter queue before the offset is committed. If the registry is the problem, the service stops instead, so an outage can't empty good orders into the queue.
 - **Exactly-once results.** Flink writes revenue rows in a Kafka transaction and commits it with the checkpoint.
 
 This is a learning setup: one Kafka broker, no encryption, and Kafka's data lives inside its container.
@@ -217,17 +277,24 @@ This is a learning setup: one Kafka broker, no encryption, and Kafka's data live
 ## Project layout
 
 ```
-docker-compose.yml          Kafka, Kafka UI and Flink
-flink/Dockerfile            Flink image with the Kafka connector
+docker-compose.yml          Kafka, Kafka UI, the schema registry and Flink
+flink/Dockerfile            Flink image with the Kafka and Avro add-ons
 scripts/create-topics.sh    creates the topics
 netcheck.py                 tests the Kafka connection in three steps
-order_producer.py           writes random orders
+order_producer.py           writes random orders as JSON
+avro_producer.py            writes orders as Avro, checked against the schema
+register_schema.py          registers a schema, or asks if a change is safe
+schemas/                    the order schema, versions 1 and 2
+order_check.py              decides whether an order is usable
+replay_dlq.py               shows, repairs and resends orders that were set aside
 order_consumer.py           reads orders as part of a consumer group
 payment_service.py          reads orders and writes simulated payments
 safe_payment_service.py     the same, but survives restarts and crashes
 notebook.py                 stores planned payments in a SQLite file
 revenue_consumer.py         prints revenue results and marks duplicates
 sql/orders.sql              describes the orders and payments topics as Flink tables
+sql/orders_avro.sql         the same tables, with orders read as Avro
+sql/coupons.sql             counts the coupons in all stored orders
 sql/revenue_job.sql         Flink job: revenue per category every 10 seconds
 sql/unpaid_job.sql          Flink job: orders not paid within 30 seconds
 ```
@@ -238,4 +305,8 @@ sql/unpaid_job.sql          Flink job: orders not paid within 30 seconds
 - [x] Recover a Flink job from a checkpoint after a crash
 - [x] Join two streams to find unpaid orders
 - [x] Keep the payment service's work safe across crashes
+- [x] Set bad messages aside instead of stopping
+- [x] Check orders against a schema, and change it safely
+- [ ] Run Kafka on three servers and stop one
+- [ ] Monitor lag and checkpoints
 - [ ] Build the same job with Flink's DataStream API
