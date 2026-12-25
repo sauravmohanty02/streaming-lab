@@ -322,7 +322,7 @@ The regular join first shows an order with no payment, then takes that row back 
 | **Schema change:** send 457 orders in two schema versions to readers that only know the first | All were handled. Flink's 69 alerts and 28 revenue rows were all correct. |
 | **Kafka server crash:** kill one of three servers while 273 orders are sent | None were lost or stored twice. The longest wait for a confirmation was 10 seconds. |
 | **Two of three servers down:** send 331 orders with `acks=all` | Kafka stopped confirming orders until a second server was back. Then all 331 were stored. |
-| **Pipeline on the cluster:** crash two servers, one after the other, during 1,650 orders | No order was lost and neither Flink job restarted. All 398 alerts and 79 revenue windows were correct. 20 payments were stored twice, each with the same `payment_id`. |
+| **Pipeline on the cluster:** send 2,170 orders in two runs, with three server crashes in total | No order was lost and neither Flink job restarted. All 398 alerts and 79 revenue windows were correct. 20 payments were stored twice, each copy with the same `payment_id`. |
 
 ## How it works
 
