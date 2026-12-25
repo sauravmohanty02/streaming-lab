@@ -75,12 +75,13 @@ def main():
     parser.add_argument("--never-pct", type=float, default=0.1, help="fraction never paid")
     parser.add_argument("--avro", action="store_true", help="read Avro from orders_avro")
     parser.add_argument("--registry", default="http://localhost:8085")
+    parser.add_argument("--notes", default="payments.db", help="the notebook file; use one per Kafka cluster")
     args = parser.parse_args()
 
     topic = "orders_avro" if args.avro else "orders"
     read = avro_reader(args.registry) if args.avro else read_order
 
-    db = open_notebook()                            # payments.db, in this folder
+    db = open_notebook(args.notes)                  # payments.db, unless you choose another file
     consumer = Consumer({
         "bootstrap.servers": args.bootstrap,
         "group.id": "payment-service",
