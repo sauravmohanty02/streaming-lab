@@ -1,7 +1,8 @@
 """
 Payment service that survives a restart: its notes are in a file, not in memory.
 
-Run:  python safe_payment_service.py
+Run:  python safe_payment_service.py           reads JSON from `orders`
+      python safe_payment_service.py --avro    reads Avro from `orders_avro`
 """
 
 import argparse
@@ -13,7 +14,7 @@ import uuid
 from confluent_kafka import Consumer, Producer
 
 from notebook import open_notebook, save_note, due_notes, mark_sent, count_waiting
-from order_check import read_order
+from order_check import avro_reader, read_order
 from payment_service import METHODS, payment_delay_ms
 
 
@@ -72,7 +73,12 @@ def main():
     parser.add_argument("--bootstrap", default="localhost:9092")
     parser.add_argument("--late-pct", type=float, default=0.1, help="fraction paid after 40-60 s")
     parser.add_argument("--never-pct", type=float, default=0.1, help="fraction never paid")
+    parser.add_argument("--avro", action="store_true", help="read Avro from orders_avro")
+    parser.add_argument("--registry", default="http://localhost:8085")
     args = parser.parse_args()
+
+    topic = "orders_avro" if args.avro else "orders"
+    read = avro_reader(args.registry) if args.avro else read_order
 
     db = open_notebook()                            # payments.db, in this folder
     consumer = Consumer({
@@ -82,7 +88,7 @@ def main():
         "auto.offset.reset": "earliest",            # no bookmark yet: start at the beginning, skip nothing
         "enable.auto.commit": False,                # we move the bookmark ourselves
     })
-    consumer.subscribe(["orders"])
+    consumer.subscribe([topic])
 
     producer = Producer({
         "bootstrap.servers": args.bootstrap,
@@ -92,12 +98,12 @@ def main():
     })
 
     print(f"{count_waiting(db)} payments still waiting from last time")
-    print("waiting for orders... (Ctrl-C to stop)")
+    print(f"waiting for orders in {topic}... (Ctrl-C to stop)")
     try:
         while True:
             msg = consumer.poll(0.2)
             if msg is not None and msg.error() is None:
-                order, reason = read_order(msg.value())
+                order, reason = read(msg.value())
                 if reason:
                     set_aside(producer, msg, reason)                      # 1. keep a copy
                     consumer.commit(message=msg, asynchronous=False)      # 2. move the bookmark

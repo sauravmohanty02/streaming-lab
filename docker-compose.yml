@@ -43,9 +43,26 @@ services:                                   # each entry under here = one contai
     environment:
       KAFKA_CLUSTERS_0_NAME: local          # display name in the UI
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092   # a container, so it uses the INTERNAL door
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY: http://schema-registry:8081   # lets the UI show schemas
     depends_on:
       kafka:
         condition: service_healthy          # wait until the healthcheck passes, not just "started"
+
+  # ───────────────────────── SCHEMA REGISTRY ─────────────────────────
+  schema-registry:
+    image: confluentinc/cp-schema-registry:8.4.1
+    container_name: schema-registry
+    ports:
+      - "8085:8081"                         # 8081 on your computer is already Flink's dashboard
+    environment:                            # SCHEMA_REGISTRY_X_Y becomes setting x.y
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:29092   # it keeps the schemas in a Kafka topic
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 1      # one broker, so one copy
+      SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: full            # a change must be safe for old AND new readers
+    depends_on:
+      kafka:
+        condition: service_healthy
 
   # ───────────────────────── FLINK ─────────────────────────
   jobmanager:

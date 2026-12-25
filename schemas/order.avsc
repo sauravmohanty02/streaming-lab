@@ -1,0 +1,15 @@
+{
+  "type": "record",
+  "name": "Order",
+  "namespace": "shop",
+  "doc": "One order placed in the shop.",
+  "fields": [
+    {"name": "order_id",   "type": "string", "doc": "Unique id of this order"},
+    {"name": "user_id",    "type": "string", "doc": "Who ordered"},
+    {"name": "product",    "type": "string"},
+    {"name": "category",   "type": "string"},
+    {"name": "price",      "type": "double", "doc": "Price of one item, in dollars"},
+    {"name": "quantity",   "type": "int"},
+    {"name": "event_time", "type": "long",   "doc": "When it was ordered, in milliseconds since 1970"}
+  ]
+}

@@ -7,4 +7,5 @@ $KT --create --if-not-exists --topic revenue_per_window --partitions 3 --replica
 $KT --create --if-not-exists --topic payments      --partitions 3 --replication-factor 1
 $KT --create --if-not-exists --topic unpaid_orders --partitions 3 --replication-factor 1
 $KT --create --if-not-exists --topic orders_dlq    --partitions 3 --replication-factor 1
+$KT --create --if-not-exists --topic orders_avro   --partitions 3 --replication-factor 1
 $KT --describe --topic orders

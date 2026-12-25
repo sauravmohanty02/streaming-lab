@@ -47,6 +47,6 @@ SELECT * FROM orders
 WHERE order_id   IS NOT NULL
   AND user_id    IS NOT NULL
   AND category   IS NOT NULL
-  AND price      IS NOT NULL
-  AND quantity   IS NOT NULL
+  AND price > 0 AND price < 1000000
+  AND quantity > 0
   AND order_time IS NOT NULL;
